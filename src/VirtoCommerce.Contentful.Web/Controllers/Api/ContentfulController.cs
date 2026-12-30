@@ -17,6 +17,7 @@ using VirtoCommerce.Contentful.Data.Extensions;
 using VirtoCommerce.ContentModule.Core.Services;
 using VirtoCommerce.Pages.Core.Events;
 using VirtoCommerce.Platform.Core.Common;
+using VirtoCommerce.Platform.Core.Security;
 using VirtoCommerce.StoreModule.Core.Services;
 using YamlDotNet.Serialization;
 
@@ -61,7 +62,6 @@ public class ContentfulController : Controller
     [Route("{storeId}")]
     public async Task<IActionResult> WebhookHandlerAsync(string storeId)
     {
-        // TODO: add check if user has store permissions
         var entry = await _contentfulReader.ReadEntry(Request.Body);
 
         if (entry.EntryType == EntryType.Unknown)
@@ -77,16 +77,25 @@ public class ContentfulController : Controller
         }
 
         // X-Contentful-Topic
-        var headers = Request.Headers;
+        var action = Request.Headers["X-Contentful-Topic"].FirstOrDefault().ToPageOperation();
 
-        if (headers.TryGetValue("X-Contentful-Topic", out var operations))
+        if (action is PageOperation.Publish or PageOperation.Unpublish or PageOperation.Delete)
         {
-            var op = operations.FirstOrDefault();
-            var action = op.ToPageOperation();
+            if (!HasPermission(action))
+            {
+                return Forbid();
+            }
 
             // TODO: get language from the response, add support for multiple languages
             if (entry.EntryType == EntryType.Page) // create/update/delete CMS pages
             {
+                // the page file is found by entry id, the unpublish and delete events can come without fields
+                if (action != PageOperation.Publish)
+                {
+                    await UnpublishContentPage(storeId, entry.SystemProperties.Id);
+                    return Ok(string.Format("Page updated successfully \"{0}\"", entry.SystemProperties.Id));
+                }
+
                 // go through all the languages
                 if (!entry.Fields.TryGetValue("pageName", out var fields) && !entry.Fields.TryGetValue("title", out fields))
                 {
@@ -97,7 +106,7 @@ public class ContentfulController : Controller
                     foreach (var lang in fields.Keys)
                     {
                         var page = new LocalizedPageEntity(entry.SystemProperties.Id, lang, entry.Fields);
-                        await RouteContentCall(action, storeId, page);
+                        await PublishContentPage(storeId, page);
                     }
                 }
 
@@ -112,6 +121,15 @@ public class ContentfulController : Controller
 
         }
         return Ok($"No handler for type \"{entry.SystemProperties.ContentType.SystemProperties.Id}\" found");
+    }
+
+    private bool HasPermission(PageOperation operation)
+    {
+        // publishing creates a new item or updates the existing one
+        return operation == PageOperation.Publish
+            ? User.HasGlobalPermission(ContentfulConstants.Security.Permissions.Create) &&
+              User.HasGlobalPermission(ContentfulConstants.Security.Permissions.Update)
+            : User.HasGlobalPermission(ContentfulConstants.Security.Permissions.Delete);
     }
 
     #region Product
@@ -291,27 +309,13 @@ public class ContentfulController : Controller
     #endregion
 
     #region CMS
-    private async Task RouteContentCall(PageOperation op, string storeId, LocalizedPageEntity entry)
-    {
-        if (op == PageOperation.Unknown) // unpublish
-        {
-            await UnpublishContentPage(storeId, entry);
-        }
-        else if (op == PageOperation.Publish) // publish
-        {
-            await PublishContentPage(storeId, entry);
-        }
-    }
-
-    [Authorize(ContentfulConstants.Security.Permissions.Delete)]
-    private Task UnpublishContentPage(string storeId, LocalizedPageEntity entry)
+    private Task UnpublishContentPage(string storeId, string entryId)
     {
         var path = _pathResolver.GetContentBasePath("pages", storeId);
         var storageProvider = _blobContentStorageProviderFactory.CreateProvider(path);
-        return storageProvider.RemoveAsync(new[] { $"{entry.Id}.md" });
+        return storageProvider.RemoveAsync(new[] { $"{entryId}.md" });
     }
 
-    [Authorize(ContentfulConstants.Security.Permissions.Create)]
     private async Task PublishContentPage(string storeId, LocalizedPageEntity entry)
     {
         var path = _pathResolver.GetContentBasePath("pages", storeId);
